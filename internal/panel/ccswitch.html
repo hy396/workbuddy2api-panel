@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>官方 CC Switch 导入 · WorkBuddy2API</title>
+<!-- 主题首帧预热：读 localStorage['wb2api.theme']，与主面板同源同键（CSP 要求外链）。 -->
+<script src="/panel/theme.js"></script>
+<style>
+:root {
+  --bg: #0b0f19; --surface: #111827; --surface-2: #172033; --raise: #1e293b;
+  --line: rgba(148, 163, 184, .16); --line-soft: rgba(148, 163, 184, .09);
+  --ink: #f1f5f9; --ink-2: #94a3b8; --ink-3: #64748b;
+  --accent: #60a5fa; --accent-ink: #081226; --accent-soft: rgba(96, 165, 250, .14);
+  --ok: #34d399; --warn: #fbbf24; --bad: #f87171;
+  --shadow: 0 1px 2px rgba(0,0,0,.35), 0 10px 28px -14px rgba(0,0,0,.65);
+  --radius: 12px;
+  --mono: ui-monospace, "Cascadia Mono", "SF Mono", Consolas, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+[data-theme="light"] {
+  --bg: #f1f5f9; --surface: #ffffff; --surface-2: #f8fafc; --raise: #ffffff;
+  --line: rgba(15, 23, 42, .09); --line-soft: rgba(15, 23, 42, .055);
+  --ink: #0f172a; --ink-2: #475569; --ink-3: #64748b;
+  --accent: #2563eb; --accent-ink: #ffffff; --accent-soft: rgba(37, 99, 235, .12);
+  --ok: #059669; --warn: #d97706; --bad: #dc2626;
+  --shadow: 0 1px 2px rgba(15,23,42,.06), 0 10px 28px -14px rgba(15,23,42,.25);
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.55 var(--sans); }
+.wrap { max-width: 860px; margin: 0 auto; padding: 28px 20px 60px; }
+.top { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; flex-wrap: wrap; }
+.top h1 { font-size: 20px; margin: 0; letter-spacing: -.02em; }
+.back { color: var(--accent); text-decoration: none; font-size: 13px; }
+.back:hover { text-decoration: underline; }
+.sub { color: var(--ink-2); font-size: 13px; margin: 0 0 20px; }
+
+.box { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); margin-bottom: 14px; overflow: hidden; }
+.box > header { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--line-soft); }
+.box > header h3 { margin: 0; font-size: 14px; font-weight: 650; }
+.grow { flex: 1; }
+.note { color: var(--ink-3); font-size: 12px; }
+.pad { padding: 16px; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 16px; }
+@media (max-width: 640px) { .grid2 { grid-template-columns: 1fr; } }
+.fld { display: block; }
+.fld > .lb { display: block; font-size: 12px; color: var(--ink-2); margin-bottom: 5px; }
+.fld input, .fld select {
+  width: 100%; padding: 8px 10px; background: var(--surface-2); color: var(--ink);
+  border: 1px solid var(--line); border-radius: 8px; font: 13px var(--mono);
+}
+.fld input[readonly] { color: var(--ink-2); }
+.hint { color: var(--ink-3); font-size: 12px; margin: 8px 0 0; }
+.hint ul { margin: 4px 0 0; padding-left: 18px; }
+code { background: var(--surface-2); border: 1px solid var(--line-soft); border-radius: 5px; padding: 1px 5px; font: 12px var(--mono); }
+.btn, .xs {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--surface-2); color: var(--ink); font: 13px var(--sans); cursor: pointer;
+  text-decoration: none;
+}
+.btn:hover, .xs:hover { border-color: var(--accent); }
+.btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+.xs { padding: 4px 10px; font-size: 12px; }
+.btn:disabled, .xs:disabled { opacity: .55; cursor: not-allowed; }
+
+.veil { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: flex; align-items: center; justify-content: center; z-index: 50; padding: 20px; }
+.veil[hidden] { display: none; }
+.dlg { width: 100%; max-width: 420px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
+.dlg header { padding: 16px 18px; border-bottom: 1px solid var(--line-soft); }
+.dlg header h3 { margin: 0 0 4px; font-size: 15px; }
+.dlg .body { padding: 18px; }
+.dlg footer { display: flex; padding: 12px 18px; border-top: 1px solid var(--line-soft); }
+.dlg input { width: 100%; padding: 9px 11px; background: var(--surface-2); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; font: 13px var(--mono); }
+.state.err { color: var(--bad); font-size: 12px; }
+
+#toasts { position: fixed; right: 18px; bottom: 18px; display: flex; flex-direction: column; gap: 8px; z-index: 60; }
+.tst { background: var(--raise); border: 1px solid var(--line); border-left: 3px solid var(--ink-3); border-radius: 10px; padding: 10px 15px; font-size: 13px; box-shadow: var(--shadow); max-width: 380px; }
+.tst.ok { border-left-color: var(--ok); }
+.tst.err { border-left-color: var(--bad); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <h1>官方 CC Switch 导入</h1>
+    <span class="grow"></span>
+    <a class="back" href="/panel/#agents">← 返回主面板</a>
+  </div>
+  <p class="sub">一键把 Claude Code / Codex 供应商导入官方 CC Switch。生成的是原生协议深链，CC Switch 无需开启本地路由（需 v4.0.10+）。模型映射修改后自动保存，重启不丢。</p>
+
+  <div class="box">
+    <header><h3>生成结果</h3><span class="grow"></span>
+      <button type="button" class="xs" id="btnGen">重新生成</button>
+    </header>
+    <div class="pad" id="ccOut"><div class="hint">正在生成…</div></div>
+  </div>
+</div>
+
+<div class="veil" id="keyVeil" hidden>
+  <div class="dlg">
+    <header><h3>需要访问密钥</h3><div class="hint">该网关已启用 api_key 鉴权，请输入 config.json 中的密钥。</div></header>
+    <div class="body">
+      <input type="password" id="keyInput" placeholder="api_key" autocomplete="off">
+      <div class="state err" id="keyErr" hidden style="margin-top:10px">密钥不正确，请重试。</div>
+    </div>
+    <footer><span class="grow"></span><button class="primary" id="btnKey">进入</button></footer>
+  </div>
+</div>
+<div id="toasts"></div>
+<script src="/panel/ccswitch.js"></script>
+</body>
+</html>

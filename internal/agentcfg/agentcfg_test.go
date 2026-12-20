@@ -1,24 +1,22 @@
 package agentcfg
 
 import (
-	"encoding/base64"
 	"encoding/json"
-	"net/url"
 	"strings"
 	"testing"
 )
 
-func TestClientsCoverEightAndUnique(t *testing.T) {
+func TestClientsCoverSevenAndUnique(t *testing.T) {
 	clients := Clients()
-	if len(clients) != 8 {
-		t.Fatalf("客户端数量 = %d，want 8", len(clients))
+	if len(clients) != 7 {
+		t.Fatalf("客户端数量 = %d，want 7", len(clients))
 	}
 	seen := map[string]bool{}
 	for _, c := range clients {
 		if c.ID == "" || c.Label == "" || c.Desc == "" {
 			t.Errorf("客户端字段不完整：%+v", c)
 		}
-		if c.Protocol != "openai" && c.Protocol != "anthropic" && c.Protocol != "native" {
+		if c.Protocol != "openai" && c.Protocol != "anthropic" {
 			t.Errorf("%s: protocol = %q", c.ID, c.Protocol)
 		}
 		if seen[c.ID] {
@@ -57,30 +55,8 @@ func TestGenerateAllClients(t *testing.T) {
 		if !res.KeyIncluded {
 			t.Errorf("%s: key_included = false", c.ID)
 		}
-		if len(res.Notes) == 0 {
-			t.Fatalf("%s: notes 为空", c.ID)
-		}
-		// 「官方 CC Switch」不产出文件片段，而是两条 ccswitch:// 深链。
-		if c.ID == CCSwitchClientID {
-			if len(res.Files) != 0 {
-				t.Errorf("ccswitch 不应有文件片段：%+v", res.Files)
-			}
-			if len(res.Links) != 2 {
-				t.Fatalf("ccswitch links = %d，want 2", len(res.Links))
-			}
-			for _, l := range res.Links {
-				q := parseCcSwitchLink(t, l.URL)
-				if q.Get("apiKey") != key {
-					t.Errorf("ccswitch 链接里没有密钥：%s", l.URL)
-				}
-				if !strings.HasPrefix(q.Get("endpoint"), res.RootURL) {
-					t.Errorf("ccswitch 链接里没有网关地址：%s", l.URL)
-				}
-			}
-			continue
-		}
-		if len(res.Files) == 0 {
-			t.Fatalf("%s: files=0", c.ID)
+		if len(res.Files) == 0 || len(res.Notes) == 0 {
+			t.Fatalf("%s: files=%d notes=%d", c.ID, len(res.Files), len(res.Notes))
 		}
 		var joined strings.Builder
 		for _, f := range res.Files {
@@ -256,139 +232,6 @@ func TestNormalizeModelsCapsCount(t *testing.T) {
 	}
 	if got := normalizeModels(in); len(got) != maxModels {
 		t.Fatalf("len = %d，want %d", len(got), maxModels)
-	}
-}
-
-// parseCcSwitchLink 解析 ccswitch://v1/import 链接并校验协议头。
-func parseCcSwitchLink(t *testing.T, raw string) url.Values {
-	t.Helper()
-	u, err := url.Parse(raw)
-	if err != nil {
-		t.Fatalf("解析链接失败：%v\n%s", err, raw)
-	}
-	if u.Scheme != "ccswitch" || u.Host != "v1" || u.Path != "/import" {
-		t.Fatalf("链接协议/路径不对：%s", raw)
-	}
-	return u.Query()
-}
-
-func TestGenerateCcSwitchDefaults(t *testing.T) {
-	res, err := Generate(Request{Client: CCSwitchClientID, BaseURL: "https://gw.example.com/v1", APIKey: "sk-test"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := map[string]string{
-		"defaultModel": "cn:deepseek-v4.1-flash",
-		"sonnet":       "global:deepseek-v4.1-flash",
-		"opus":         "cn:deepseek-v4.1-flash",
-		"haiku":        "global:hy4flash-free",
-		"fable":        "cn:hy4flash-free",
-		"codex":        "cn:deepseek-v4.1-flash",
-	}
-	for k, v := range want {
-		if res.Selection[k] != v {
-			t.Errorf("selection[%s] = %q，want %q", k, res.Selection[k], v)
-		}
-	}
-	if len(res.Links) != 2 {
-		t.Fatalf("links = %d，want 2", len(res.Links))
-	}
-	claude := parseCcSwitchLink(t, res.Links[0].URL)
-	if res.Links[0].ID != "claude" || res.Links[0].App != "claude" {
-		t.Errorf("links[0] 元信息不对：%+v", res.Links[0])
-	}
-	for k, v := range map[string]string{
-		"resource": "provider", "app": "claude", "name": ccswitchName,
-		"endpoint": "https://gw.example.com", "apiKey": "sk-test",
-		"apiFormat": "anthropic", "model": want["defaultModel"],
-		"sonnetModel": want["sonnet"], "opusModel": want["opus"],
-		"haikuModel": want["haiku"], "fableModel": want["fable"],
-	} {
-		if got := claude.Get(k); got != v {
-			t.Errorf("claude 链接参数 %s = %q，want %q", k, got, v)
-		}
-	}
-	codex := parseCcSwitchLink(t, res.Links[1].URL)
-	for k, v := range map[string]string{
-		"resource": "provider", "app": "codex", "name": ccswitchName,
-		"endpoint": "https://gw.example.com/v1", "apiKey": "sk-test",
-		"apiFormat": "openai_responses", "model": want["codex"], "configFormat": "toml",
-	} {
-		if got := codex.Get(k); got != v {
-			t.Errorf("codex 链接参数 %s = %q，want %q", k, got, v)
-		}
-	}
-	rawCfg, err := base64.StdEncoding.DecodeString(codex.Get("config"))
-	if err != nil {
-		t.Fatalf("codex config 不是合法 base64：%v", err)
-	}
-	cfg := string(rawCfg)
-	for _, wantLine := range []string{
-		`model_provider = "custom"`,
-		`model = "cn:deepseek-v4.1-flash"`,
-		`base_url = "https://gw.example.com/v1"`,
-		`wire_api = "responses"`,
-		`model_catalog_url = "https://gw.example.com/codex/models"`,
-	} {
-		if !strings.Contains(cfg, wantLine) {
-			t.Errorf("codex config.toml 缺少 %s：\n%s", wantLine, cfg)
-		}
-	}
-}
-
-func TestGenerateCcSwitchOverrides(t *testing.T) {
-	res, err := Generate(Request{
-		Client:  CCSwitchClientID,
-		BaseURL: "http://127.0.0.1:7863",
-		APIKey:  "sk-test",
-		CCSwitch: map[string]string{
-			"sonnet": " global:gpt-6-luna ",
-			"haiku":  "",
-			"codex":  "global:deepseek-v4.1-flash",
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.Selection["sonnet"] != "global:gpt-6-luna" {
-		t.Errorf("sonnet 覆盖未生效：%q", res.Selection["sonnet"])
-	}
-	if res.Selection["haiku"] != "global:hy4flash-free" {
-		t.Errorf("空值应回落默认：%q", res.Selection["haiku"])
-	}
-	if res.Selection["opus"] != "cn:deepseek-v4.1-flash" {
-		t.Errorf("未覆盖字段应保持默认：%q", res.Selection["opus"])
-	}
-	codex := parseCcSwitchLink(t, res.Links[1].URL)
-	if codex.Get("model") != "global:deepseek-v4.1-flash" {
-		t.Errorf("codex model = %q", codex.Get("model"))
-	}
-	claude := parseCcSwitchLink(t, res.Links[0].URL)
-	if claude.Get("sonnetModel") != "global:gpt-6-luna" || claude.Get("endpoint") != "http://127.0.0.1:7863" {
-		t.Errorf("claude 参数不对：sonnet=%q endpoint=%q", claude.Get("sonnetModel"), claude.Get("endpoint"))
-	}
-}
-
-func TestGenerateCcSwitchNoKeyPlaceholderAndNewline(t *testing.T) {
-	res, err := Generate(Request{Client: CCSwitchClientID, BaseURL: "http://127.0.0.1:7863"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.KeyIncluded {
-		t.Fatal("key_included 应为 false")
-	}
-	claude := parseCcSwitchLink(t, res.Links[0].URL)
-	if claude.Get("apiKey") != placeholderKey {
-		t.Errorf("占位符 key = %q", claude.Get("apiKey"))
-	}
-	if len(res.Notes) < 4 { // 一条鉴权提示 + 三条客户端提示
-		t.Errorf("notes = %v", res.Notes)
-	}
-	if _, err := Generate(Request{
-		Client: CCSwitchClientID, BaseURL: "http://127.0.0.1:7863", APIKey: "k",
-		CCSwitch: map[string]string{"sonnet": "a\nb"},
-	}); err == nil || !strings.Contains(err.Error(), "含换行") {
-		t.Errorf("换行模型应报错，err = %v", err)
 	}
 }
 

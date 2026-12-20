@@ -52,8 +52,6 @@ func TestAgentConfigFrontendNavAndView(t *testing.T) {
 		`id="acOut"`,
 		`id="btnAcGen"`,
 		`.ac-pre {`,
-		`.ac-link-card {`,
-		`.ac-map {`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("index.html 缺 %s", want)
@@ -80,10 +78,7 @@ func TestAgentConfigFrontendWiring(t *testing.T) {
 		t.Errorf("go() 没有分发到 loadAgentConfig")
 	}
 
-	for _, name := range []string{
-		"loadAgentConfig", "genAgentConfig", "renderAgentConfig", "copyAgentFile",
-		"ensureAcModels", "renderCcSwitchLinks", "saveCcSwitchSelection", "resetCcSwitch", "copyCcSwitchLink",
-	} {
+	for _, name := range []string{"loadAgentConfig", "genAgentConfig", "renderAgentConfig", "copyAgentFile"} {
 		if _, ok := agentFuncBody(src, name); !ok {
 			t.Errorf("app.js 缺函数 %s", name)
 		}
@@ -104,39 +99,5 @@ func TestAgentConfigFrontendWiring(t *testing.T) {
 	}
 	if !strings.Contains(src, `class="ac-pre"`) {
 		t.Error("片段没有套 .ac-pre 预格式块")
-	}
-}
-
-// 「官方 CC Switch」页的前端接线：深链卡片、模型映射下拉、保存/恢复默认/复制。
-func TestAgentConfigCcSwitchFrontendWiring(t *testing.T) {
-	b, err := os.ReadFile("app.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	src := string(b)
-	for _, want := range []string{
-		`agent_config/ccswitch`,
-		`id="acCcReset"`,
-		`data-cc-field`,
-		`data-cc-copy`,
-		`data-cc-reset`,
-		`ac-link-card`,
-		`copyText(`,
-		`client === 'ccswitch'`,
-	} {
-		if !strings.Contains(src, want) {
-			t.Errorf("app.js 缺 %s", want)
-		}
-	}
-	// 事件委托必须绑在函数体外：#acOut 内容随渲染重建，写进 render 函数里不会生效。
-	renderBody, _ := agentFuncBody(src, "renderCcSwitchLinks")
-	if strings.Contains(renderBody, "addEventListener") {
-		t.Error("acOut 的事件委托被写进了 renderCcSwitchLinks 函数体内")
-	}
-	if !strings.Contains(src, "$('acOut').addEventListener('click'") {
-		t.Error("缺少 acOut 的 click 事件委托")
-	}
-	if !strings.Contains(src, "$('acOut').addEventListener('change'") {
-		t.Error("缺少 acOut 的 change 事件委托")
 	}
 }

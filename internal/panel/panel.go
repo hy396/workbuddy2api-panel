@@ -308,6 +308,7 @@ func (p *Panel) routes() {
 	// 账号目录热重载（issue #199）：脚本/编排服务的确定性入口；后台轮询走同一实现。
 	p.mux.HandleFunc("POST /panel/api/accounts/reload", p.reloadAccounts)
 	p.proxyRoutes()
+	p.ccSwitchRoutes() // fork: 官方 CC Switch 独立页（实现见 ccswitch.go）
 	p.mux.HandleFunc("GET /panel/api/logs", p.logsHandler)
 	// 落盘日志按区间导出（zip）：事故复盘「把最近三天发我」不必 SSH 上去翻文件。
 	p.mux.HandleFunc("GET /panel/api/logs/export", p.logsExportHandler)
@@ -400,8 +401,6 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/config", p.saveConfig)
 	// 客户端接入：只生成「路径 + 片段」，不写盘（面板可能在容器里，碰不到客户端机器）。
 	p.mux.HandleFunc("GET /panel/api/agent_config", p.agentConfig)
-	// 「官方 CC Switch」模型映射保存到 config.json 的 ccswitch 字段（面板偏好，重启不丢）。
-	p.mux.HandleFunc("POST /panel/api/agent_config/ccswitch", p.agentConfigSaveCcSwitch)
 	p.mux.HandleFunc("POST /panel/api/model_hidden", p.setModelHidden)
 	p.mux.HandleFunc("POST /panel/api/model_effort", p.setModelEffort)
 	p.mux.HandleFunc("GET /panel/api/update", p.updateStatus)
