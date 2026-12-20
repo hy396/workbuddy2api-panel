@@ -28,7 +28,7 @@ import (
 type Config struct {
 	Listen    string `json:"listen"`     // "127.0.0.1:7863"（缺省只绑回环）
 	APIKey    string `json:"api_key"`    // 空 = 不鉴权
-	AuthDir   string `json:"auth_dir"`   // %APPDATA%\workbuddy2api（旧目录自动迁移）
+	AuthDir   string `json:"auth_dir"`   // ./auths（项目内目录；%APPDATA% 旧目录启动时自动迁回）
 	StateFile string `json:"state_file"` // ./data/state.json
 
 	// DNSServers 出站解析用的 DNS 服务器（空 = 用系统解析器）；也可用 WB2A_DNS 覆盖
@@ -832,14 +832,10 @@ func workbuddyConfigDir() string {
 // 容器重建即丢，而旧挂载目录又被同名文件挡住不再生效。测试用它验 Windows 分支。
 var authDirDesktopGOOS = runtime.GOOS
 
-// defaultAuthDir 桌面（Windows）把账号文件平铺进统一根目录；其余平台保持 ./auths。
+// defaultAuthDir 所有平台统一把账号凭证放在程序目录下的 ./auths（与 config.json / data 同级）。
+// 旧版 Windows 桌面包曾把默认目录迁到 %APPDATA%\workbuddy2api，本 fork 改回项目内目录，
+// 由 applyAuthDirDefault 负责把 %APPDATA% 里的旧账号一次性迁回。
 func defaultAuthDir() string {
-	if authDirDesktopGOOS != "windows" {
-		return legacyDefaultAuthDir
-	}
-	if dir := workbuddyConfigDir(); dir != "" {
-		return dir
-	}
 	return legacyDefaultAuthDir
 }
 
@@ -917,26 +913,25 @@ func migrateAuthFiles(src, dst string) authMigration {
 	return result
 }
 
-// migrateLegacyAuths 兼容程序目录 ./auths、%APPDATA%\auths 以及
-// %APPDATA%\workbuddy2api\auths 三个旧位置。
+// migrateUserAuthsToProject 把 Windows 旧版默认目录里的账号文件一次性迁回项目内 ./auths。
+// 旧位置：%APPDATA%\workbuddy2api（上一版 Windows 默认）、%APPDATA%\auths、
+// %APPDATA%\workbuddy2api\auths（更早的短暂默认）。旧文件保留、同名不覆盖。
 //
-// 只跑一次（issue #336）：旧目录里的原件按设计保留，所以「看目标不存在就拷」这个
-// 判据会让面板里删掉的号在下次启动被旧目录里那份重新拷回来——用户看到的是
-// 「移除的账号过一会自己复活」。迁移的语义是「升级时搬一次家」，不是「每次启动都
-// 拿旧目录补齐」，因此成功后落一个标记，之后一律跳过。
-func migrateLegacyAuths(dst string) authMigration {
-	if os.Getenv("WB2A_NO_AUTH_MIGRATION") != "" {
+// 只跑一次：成功后落 projectMigrationMarker 标记，之后一律跳过（否则面板里删掉的号
+// 会在下次启动被旧目录里那份重新拷回来，issue #336 同类问题）。非 Windows 不执行。
+func migrateUserAuthsToProject(dst string) authMigration {
+	if os.Getenv("WB2A_NO_AUTH_MIGRATION") != "" || dst == "" || authDirDesktopGOOS != "windows" {
 		return authMigration{}
 	}
-	if dst == "" {
-		return authMigration{}
-	}
-	marker := filepath.Join(dst, legacyMigrationMarker)
+	marker := filepath.Join(dst, projectMigrationMarker)
 	if _, err := os.Stat(marker); err == nil {
 		return authMigration{}
 	}
 	var total authMigration
-	for _, src := range []string{legacyDefaultAuthDir, legacyUserAuthDir(), legacyNestedAuthDir()} {
+	for _, src := range []string{workbuddyConfigDir(), legacyUserAuthDir(), legacyNestedAuthDir()} {
+		if src == "" || filepath.Clean(src) == filepath.Clean(dst) {
+			continue
+		}
 		r := migrateAuthFiles(src, dst)
 		total.found += r.found
 		total.failed += r.failed
@@ -945,7 +940,7 @@ func migrateLegacyAuths(dst string) authMigration {
 	// 本来也会保持旧目录，两者口径一致）。
 	if total.failed == 0 {
 		if err := os.MkdirAll(dst, 0o700); err == nil {
-			if err := safefile.Write(marker, []byte("legacy auths migrated; delete this file to re-run migration\n"), 0o600); err != nil {
+			if err := safefile.Write(marker, []byte("user auths migrated to project dir; delete this file to re-run migration\n"), 0o600); err != nil {
 				log.Printf("WARN: 写迁移标记 %s 失败: %v（下次启动会再迁移一次）", marker, err)
 			}
 		}
@@ -953,13 +948,17 @@ func migrateLegacyAuths(dst string) authMigration {
 	return total
 }
 
-// legacyMigrationMarker 迁移完成标记文件名（落在新账号目录里，不匹配 workbuddy*.json，
-// 不会被当成账号文件）。要重新迁移时删掉它即可。
-const legacyMigrationMarker = ".legacy-auths-migrated"
+// projectMigrationMarker 是「从 %APPDATA% 迁回项目目录」的完成标记文件名（落在 ./auths 里，
+// 不匹配 workbuddy*.json，不会被当成账号文件）。与旧版的 .legacy-auths-migrated 分开，
+// 因为 ./auths 里可能已经存在旧标记，复用会挡住这次反向迁移。要重新迁移删掉它即可。
+const projectMigrationMarker = ".auths-project-migrated"
 
-// applyAuthDirDefault 把旧默认目录升级到 %APPDATA%\workbuddy2api。
-// 显式配置或 WB2A_AUTH_DIR 覆盖的值一律不动。迁移失败时保持原 AuthDir，
-// 避免旧目录里的账号因为新目录不可写而整池消失。
+// applyAuthDirDefault 把账号目录统一回项目内 ./auths。
+// 旧版 Windows 桌面包会把默认目录改写到 %APPDATA%\workbuddy2api；本 fork 反向迁回：
+// 当 AuthDir 为空、或是旧默认目录之一（./auths、%APPDATA%\workbuddy2api、
+// %APPDATA%\auths、%APPDATA%\workbuddy2api\auths）时，先把旧目录里的账号迁回 ./auths，
+// 再把 AuthDir 设为 ./auths。显式自定义路径或 WB2A_AUTH_DIR 覆盖的值一律不动；
+// 迁移失败或目标不可写时保持原 AuthDir，避免号池变空。
 func applyAuthDirDefault(c *Config) {
 	if os.Getenv("WB2A_AUTH_DIR") != "" {
 		return
@@ -967,23 +966,32 @@ func applyAuthDirDefault(c *Config) {
 	if authDirDesktopGOOS != "windows" {
 		return
 	}
-	dst := defaultAuthDir()
-	legacyUser := legacyUserAuthDir()
-	legacyNested := legacyNestedAuthDir()
-	if filepath.Clean(c.AuthDir) != filepath.Clean(legacyDefaultAuthDir) &&
-		filepath.Clean(c.AuthDir) != filepath.Clean(legacyUser) &&
-		filepath.Clean(c.AuthDir) != filepath.Clean(legacyNested) &&
-		filepath.Clean(c.AuthDir) != filepath.Clean(dst) {
+	dst := defaultAuthDir() // ./auths
+	legacyDirs := []string{
+		legacyDefaultAuthDir,
+		workbuddyConfigDir(),
+		legacyUserAuthDir(),
+		legacyNestedAuthDir(),
+	}
+	isLegacy := strings.TrimSpace(c.AuthDir) == ""
+	cur := filepath.Clean(c.AuthDir)
+	for _, d := range legacyDirs {
+		if d != "" && cur == filepath.Clean(d) {
+			isLegacy = true
+			break
+		}
+	}
+	if !isLegacy {
 		return
 	}
-	migration := migrateLegacyAuths(dst)
+	migration := migrateUserAuthsToProject(dst)
 	if migration.failed > 0 {
 		log.Printf("WARN: %d 个旧账号未能迁移到 %s，保持 auth_dir=%s 避免号池变空",
 			migration.failed, dst, c.AuthDir)
 		return
 	}
 	if err := os.MkdirAll(dst, 0o700); err != nil {
-		log.Printf("WARN: 用户账号目录 %s 不可用: %v，保持 auth_dir=%s", dst, err, c.AuthDir)
+		log.Printf("WARN: 账号目录 %s 不可用: %v，保持 auth_dir=%s", dst, err, c.AuthDir)
 		return
 	}
 	c.AuthDir = dst
@@ -1268,7 +1276,7 @@ func WriteDefault(path string) (string, error) {
 	key := "sk-" + base64.RawURLEncoding.EncodeToString(raw)
 	c := Default()
 	c.APIKey = key
-	migrateLegacyAuths(c.AuthDir) // 删掉旧 config 后重建也别把老账号丢在程序目录
+	migrateUserAuthsToProject(c.AuthDir) // 删掉旧 config 后重建也别把 %APPDATA% 里的老账号丢了
 	_ = c.normalize()             // Default() 全合法，normalize 仅补齐 header/idle 超时的展示值
 	out, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {

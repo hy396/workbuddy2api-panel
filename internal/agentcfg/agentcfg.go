@@ -11,6 +11,7 @@
 package agentcfg
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,7 +29,40 @@ const (
 	// 一次响应里最多带这么多模型，防止把面板当成放大器。
 	maxModels   = 200
 	maxModelLen = 200
+
+	// CCSwitchClientID 是「官方 CC Switch」在客户端清单里的 ID（生成 ccswitch:// 深链，不产出文件片段）。
+	CCSwitchClientID = "ccswitch"
+	ccswitchName     = "WorkBuddy 号池"
 )
+
+// ccswitchFieldOrder 是「官方 CC Switch」模型映射的 6 个字段（config.json 的 ccswitch 对象、
+// 接口 query 参数、页面下拉框共用同一套键名与顺序）。
+var ccswitchFieldOrder = []string{"defaultModel", "sonnet", "opus", "haiku", "fable", "codex"}
+
+// ccswitchDefaults 是「官方 CC Switch」导入的内置默认映射：国服 + 国际服各两个免费模型。
+var ccswitchDefaults = map[string]string{
+	"defaultModel": "cn:deepseek-v4.1-flash",
+	"sonnet":       "global:deepseek-v4.1-flash",
+	"opus":         "cn:deepseek-v4.1-flash",
+	"haiku":        "global:hy4flash-free",
+	"fable":        "cn:hy4flash-free",
+	"codex":        "cn:deepseek-v4.1-flash",
+}
+
+// CCSwitchFieldNames 返回「官方 CC Switch」模型映射的字段顺序副本。
+func CCSwitchFieldNames() []string {
+	return append([]string(nil), ccswitchFieldOrder...)
+}
+
+// IsCCSwitchField 判断键名是否是「官方 CC Switch」模型映射的合法字段。
+func IsCCSwitchField(key string) bool {
+	for _, k := range ccswitchFieldOrder {
+		if k == key {
+			return true
+		}
+	}
+	return false
+}
 
 // ClientInfo 客户端元信息（前端下拉用）。
 type ClientInfo struct {
@@ -46,6 +80,14 @@ type File struct {
 	Content string `json:"content"`
 }
 
+// Link 一个非文件形态的接入入口（目前只有「官方 CC Switch」的 ccswitch:// 深链）。
+type Link struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+	App   string `json:"app"`
+	URL   string `json:"url"`
+}
+
 // Request 生成入参。
 type Request struct {
 	Client  string
@@ -53,6 +95,9 @@ type Request struct {
 	APIKey  string // 空 = 网关未启用鉴权
 	Model   string // 默认模型，空 = 不写，沿用客户端现有选择
 	Models  []string
+	// CCSwitch 是「官方 CC Switch」模型映射的覆盖值（键同 ccswitchFieldOrder）；
+	// 空值/缺键回落到内置默认。
+	CCSwitch map[string]string
 }
 
 // Result 生成结果。
@@ -66,6 +111,10 @@ type Result struct {
 	KeyIncluded bool     `json:"key_included"`
 	Files       []File   `json:"files"`
 	Notes       []string `json:"notes"`
+	// Links 非文件形态的接入入口（omitempty：旧 7 个客户端的 JSON 不变）。
+	Links []Link `json:"links,omitempty"`
+	// Selection 生成时实际采用的模型映射（omitempty：目前仅「官方 CC Switch」返回）。
+	Selection map[string]string `json:"selection,omitempty"`
 }
 
 var knownClients = []ClientInfo{
@@ -76,6 +125,7 @@ var knownClients = []ClientInfo{
 	{ID: "crush", Label: "Crush", Protocol: "openai", Desc: "Charm Crush；新增 providers 条目。"},
 	{ID: "zcode", Label: "ZCode", Protocol: "openai", Desc: "ZCode；新增 provider 规则（先退出 ZCode）。"},
 	{ID: "hermes", Label: "Hermes Agent", Protocol: "openai", Desc: "Hermes；注册 custom provider 并设为默认。"},
+	{ID: CCSwitchClientID, Label: "官方 CC Switch", Protocol: "native", Desc: "生成 ccswitch:// 深链，一键把 Claude Code / Codex 供应商导入官方 CC Switch（原生协议，无需 CC Switch 本地路由）。"},
 }
 
 // Clients 返回全部支持的客户端（副本，调用方改不到内部表）。
@@ -179,9 +229,114 @@ func Generate(req Request) (Result, error) {
 			"config.yaml 并入 providers.wb-proxy（api / key_env / transport），并把 model.provider 设为 custom:wb-proxy；密钥写 ~/.hermes/.env 的 WB_PROXY_API_KEY。",
 			"HERMES_HOME 改过时按实际目录替换 ~/.hermes。",
 		}
+	case CCSwitchClientID:
+		selection, serr := resolveCcSwitchSelection(req.CCSwitch)
+		if serr != nil {
+			return Result{}, serr
+		}
+		links, lerr := ccswitchLinks(root, v1, key, selection)
+		if lerr != nil {
+			return Result{}, lerr
+		}
+		res.Selection = selection
+		res.Links = links
+		res.Notes = []string{
+			"深链里带有网关 api_key，请勿公开分享。",
+			"Claude Code 走原生 Anthropic 协议（/v1/messages）：endpoint 填根地址（不带 /v1），CC Switch 无需开启本地路由。",
+			"Codex 走原生 Responses 协议（/v1/responses）：endpoint 填 /v1 地址，config.toml 里 wire_api=responses、model_catalog_url 指向 /codex/models，CC Switch 无需开启本地路由。",
+		}
 	}
 	res.Notes = append(notes, res.Notes...)
 	return res, nil
+}
+
+// resolveCcSwitchSelection 合并默认映射与覆盖值：空值/缺键回落到内置默认。
+func resolveCcSwitchSelection(overrides map[string]string) (map[string]string, error) {
+	out := make(map[string]string, len(ccswitchFieldOrder))
+	for _, k := range ccswitchFieldOrder {
+		v := strings.TrimSpace(overrides[k])
+		if v == "" {
+			v = ccswitchDefaults[k]
+		}
+		if strings.ContainsAny(v, "\r\n") {
+			return nil, fmt.Errorf("%s 含换行，无法写入导入链接", k)
+		}
+		out[k] = logfmt.Truncate(v, maxModelLen)
+	}
+	return out, nil
+}
+
+// ccswitchLinks 生成 Claude Code 与 Codex 两条官方 CC Switch 导入深链：
+//   - Claude Code：apiFormat=anthropic，endpoint 填根地址（不带 /v1，Claude Code 自己补 /v1/messages）
+//   - Codex：apiFormat=openai_responses，endpoint 填 /v1 地址，configFormat=toml 带
+//     wire_api=responses 与 model_catalog_url=<root>/codex/models
+func ccswitchLinks(root, v1, key string, sel map[string]string) ([]Link, error) {
+	claude, err := ccswitchImportURL(map[string]string{
+		"resource":    "provider",
+		"app":         "claude",
+		"name":        ccswitchName,
+		"endpoint":    root,
+		"apiKey":      key,
+		"apiFormat":   "anthropic",
+		"model":       sel["defaultModel"],
+		"sonnetModel": sel["sonnet"],
+		"opusModel":   sel["opus"],
+		"haikuModel":  sel["haiku"],
+		"fableModel":  sel["fable"],
+	})
+	if err != nil {
+		return nil, err
+	}
+	codexConfig := ccswitchCodexConfig(root, v1, sel["codex"])
+	codex, err := ccswitchImportURL(map[string]string{
+		"resource":     "provider",
+		"app":          "codex",
+		"name":         ccswitchName,
+		"endpoint":     v1,
+		"apiKey":       key,
+		"apiFormat":    "openai_responses",
+		"model":        sel["codex"],
+		"configFormat": "toml",
+		"config":       base64.StdEncoding.EncodeToString([]byte(codexConfig)),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return []Link{
+		{ID: "claude", Label: "Claude Code", App: "claude", URL: claude},
+		{ID: "codex", Label: "Codex", App: "codex", URL: codex},
+	}, nil
+}
+
+// ccswitchCodexConfig 是随 Codex 深链携带的 config.toml 片段。
+// model_catalog_url 指向网关的 Codex 原生模型目录 /codex/models（与 endpoint 同源）。
+func ccswitchCodexConfig(root, v1, model string) string {
+	var b strings.Builder
+	b.WriteString("model_provider = \"custom\"\n")
+	b.WriteString("model = " + quote(model) + "\n")
+	b.WriteString("\n[model_providers.custom]\n")
+	b.WriteString("name = " + quote(ccswitchName) + "\n")
+	b.WriteString("base_url = " + quote(v1) + "\n")
+	b.WriteString("wire_api = \"responses\"\n")
+	b.WriteString("model_catalog_url = " + quote(root+"/codex/models") + "\n")
+	return b.String()
+}
+
+// ccswitchImportURL 按 ccswitch://v1/import 协议拼装深链（参数做 URL 编码，空值跳过）。
+func ccswitchImportURL(params map[string]string) (string, error) {
+	u, err := url.Parse("ccswitch://v1/import")
+	if err != nil {
+		return "", err
+	}
+	q := url.Values{}
+	for k, v := range params {
+		if strings.TrimSpace(v) == "" {
+			continue
+		}
+		q.Set(k, v)
+	}
+	u.RawQuery = q.Encode()
+	return u.String(), nil
 }
 
 // normalizeBase 把用户输入的地址归一成 root（无尾斜杠、无 /v1）与 v1。

@@ -40,17 +40,22 @@ func writeConfigFile(t *testing.T, path, authDir string) {
 	}
 }
 
-func TestLoadMigratesLegacyAuthDirs(t *testing.T) {
+// TestLoadMigratesUserAuthsToProject：Windows 旧版默认目录（%APPDATA%\workbuddy2api、
+// %APPDATA%\auths、%APPDATA%\workbuddy2api\auths）里的账号，启动时一次性迁回项目内 ./auths；
+// 配置里写死旧 %APPDATA% 路径的也切回 ./auths。
+func TestLoadMigratesUserAuthsToProject(t *testing.T) {
 	setAuthDirGOOS(t, "windows")
 	cases := []struct {
-		name    string
-		file    string
-		oldDir  func() string
-		useJSON bool
+		name       string
+		file       string
+		oldDir     func() string
+		cfgAuthDir func() string // 配置里写的 auth_dir；空 = 不写（用默认）
 	}{
-		{"program dir", "workbuddy-test.json", func() string { return "auths" }, false},
-		{"user root", "workbuddy-prev.json", legacyUserAuthDir, true},
-		{"nested user dir", "workbuddy-nested.json", legacyNestedAuthDir, true},
+		{"appdata default dir, config 缺省", "workbuddy-appdata.json", workbuddyConfigDir, func() string { return "" }},
+		{"appdata default dir, config 写死旧路径", "workbuddy-pinned.json", workbuddyConfigDir, workbuddyConfigDir},
+		{"legacy %APPDATA%\\auths", "workbuddy-prev.json", legacyUserAuthDir, legacyUserAuthDir},
+		{"legacy nested dir", "workbuddy-nested.json", legacyNestedAuthDir, legacyNestedAuthDir},
+		{"config 写 ./auths", "workbuddy-progdir.json", workbuddyConfigDir, func() string { return "./auths" }},
 	}
 
 	for _, tc := range cases {
@@ -70,65 +75,94 @@ func TestLoadMigratesLegacyAuthDirs(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			cfgAuthDir := ""
-			if tc.useJSON {
-				cfgAuthDir = old
-			}
 			cfgPath := filepath.Join(root, "config.json")
-			writeConfigFile(t, cfgPath, cfgAuthDir)
+			writeConfigFile(t, cfgPath, tc.cfgAuthDir())
 			c, err := Load(cfgPath)
 			if err != nil {
 				t.Fatalf("Load: %v", err)
 			}
 
-			want := defaultAuthDir()
-			if c.AuthDir != want {
-				t.Fatalf("auth_dir=%q want %q", c.AuthDir, want)
+			if c.AuthDir != legacyDefaultAuthDir {
+				t.Fatalf("auth_dir=%q want %q", c.AuthDir, legacyDefaultAuthDir)
 			}
-			if _, err := os.Stat(filepath.Join(want, tc.file)); err != nil {
-				t.Fatalf("legacy account was not migrated: %v", err)
+			if _, err := os.Stat(filepath.Join(legacyDefaultAuthDir, tc.file)); err != nil {
+				t.Fatalf("账号文件未迁回项目目录 ./auths: %v", err)
 			}
 			if _, err := os.Stat(oldFile); err != nil {
-				t.Fatalf("legacy original should be kept: %v", err)
+				t.Fatalf("旧目录原件应保留: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(legacyDefaultAuthDir, projectMigrationMarker)); err != nil {
+				t.Fatalf("缺少迁移完成标记: %v", err)
 			}
 		})
 	}
 }
 
-func TestLoadKeepsAuthDirWhenMigrationFails(t *testing.T) {
+// 旧标记 .legacy-auths-migrated 已在 ./auths 里时，不能挡住新的反向迁移。
+func TestOldMarkerDoesNotBlockProjectMigration(t *testing.T) {
 	setAuthDirGOOS(t, "windows")
 	root := t.TempDir()
-	deadRoot := filepath.Join(root, "not-a-dir")
-	if err := os.WriteFile(deadRoot, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("APPDATA", deadRoot)
-	t.Setenv("XDG_CONFIG_HOME", deadRoot)
-	t.Setenv("HOME", deadRoot)
-	t.Setenv("WB2A_AUTH_DIR", "")
-	t.Setenv("WB2A_NO_AUTH_MIGRATION", "")
-	t.Chdir(root)
+	isolateUserDirs(t, root)
 
-	legacy := filepath.Join(root, "auths")
-	if err := os.MkdirAll(legacy, 0o700); err != nil {
+	if err := os.MkdirAll(legacyDefaultAuthDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(legacy, "workbuddy-test.json"), []byte(`{"uid":"test"}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(legacyDefaultAuthDir, ".legacy-auths-migrated"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldDir := workbuddyConfigDir()
+	if err := os.MkdirAll(oldDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(oldDir, "workbuddy-oldmarker.json"), []byte(`{"uid":"test"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	cfgPath := filepath.Join(root, "config.json")
 	writeConfigFile(t, cfgPath, "./auths")
+	c, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.AuthDir != legacyDefaultAuthDir {
+		t.Fatalf("auth_dir=%q want ./auths", c.AuthDir)
+	}
+	if _, err := os.Stat(filepath.Join(legacyDefaultAuthDir, "workbuddy-oldmarker.json")); err != nil {
+		t.Fatalf("旧标记不应挡住迁移: %v", err)
+	}
+}
+
+// TestLoadKeepsAuthDirWhenMigrationFails：目标 ./auths 不可写时保持原 AuthDir，
+// 不能把号池切空。
+func TestLoadKeepsAuthDirWhenMigrationFails(t *testing.T) {
+	setAuthDirGOOS(t, "windows")
+	root := t.TempDir()
+	isolateUserDirs(t, root)
+
+	oldDir := workbuddyConfigDir()
+	if err := os.MkdirAll(oldDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(oldDir, "workbuddy-test.json"), []byte(`{"uid":"test"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// 把 ./auths 建成同名文件，让目标目录不可用
+	if err := os.WriteFile("auths", []byte("not a dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(root, "config.json")
+	writeConfigFile(t, cfgPath, oldDir)
 
 	c, err := Load(cfgPath)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if c.AuthDir != "./auths" {
-		t.Fatalf("auth_dir=%q want ./auths after migration failure", c.AuthDir)
+	if filepath.Clean(c.AuthDir) != filepath.Clean(oldDir) {
+		t.Fatalf("迁移失败时应保持旧 auth_dir=%q，实际 %q", oldDir, c.AuthDir)
 	}
 }
 
 func TestExplicitAuthDirIsNotOverridden(t *testing.T) {
+	setAuthDirGOOS(t, "windows")
 	t.Setenv("WB2A_AUTH_DIR", "")
 	dir := t.TempDir()
 	custom := filepath.Join(dir, "custom-auths")
@@ -144,8 +178,7 @@ func TestExplicitAuthDirIsNotOverridden(t *testing.T) {
 	}
 }
 
-// TestAuthDirStaysProgramDirOffWindows：容器 / systemd 部署升级后凭证目录不许搬家。
-// 默认值、以及老配置里写死的 ./auths，都必须原地不动（只在 Windows 桌面包里迁移）。
+// TestAuthDirStaysProgramDirOffWindows：非 Windows 一直就是 ./auths，不往用户配置目录复制。
 func TestAuthDirStaysProgramDirOffWindows(t *testing.T) {
 	root := t.TempDir()
 	isolateUserDirs(t, root)
@@ -178,19 +211,20 @@ func TestAuthDirStaysProgramDirOffWindows(t *testing.T) {
 	}
 }
 
-// TestLegacyMigrationDoesNotResurrectRemovedAccount：迁移只跑一次（issue #336）。
+// TestLegacyMigrationDoesNotResurrectRemovedAccount：迁移只跑一次（issue #336 同类问题）。
 //
-// 旧目录原件按设计保留，判据又是「目标不存在就拷」，于是面板里删掉的号会在下次启动
-// 被旧目录里那份重新拷回来。失败形态是「移除的账号过一会自己复活」。
+// 旧目录原件按设计保留，如果每次启动都「目标不存在就拷」，面板里删掉的号会被旧目录
+// 里那份重新拷回来。迁移成功后落标记，之后一律跳过。
 func TestLegacyMigrationDoesNotResurrectRemovedAccount(t *testing.T) {
 	setAuthDirGOOS(t, "windows")
 	root := t.TempDir()
 	isolateUserDirs(t, root)
 
-	if err := os.MkdirAll(legacyDefaultAuthDir, 0o700); err != nil {
+	oldDir := workbuddyConfigDir()
+	if err := os.MkdirAll(oldDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	oldFile := filepath.Join(legacyDefaultAuthDir, "workbuddy-336.json")
+	oldFile := filepath.Join(oldDir, "workbuddy-336.json")
 	if err := os.WriteFile(oldFile, []byte(`{"uid":"test"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -200,11 +234,11 @@ func TestLegacyMigrationDoesNotResurrectRemovedAccount(t *testing.T) {
 	if _, err := Load(cfgPath); err != nil {
 		t.Fatalf("首次 Load: %v", err)
 	}
-	migrated := filepath.Join(defaultAuthDir(), "workbuddy-336.json")
+	migrated := filepath.Join(legacyDefaultAuthDir, "workbuddy-336.json")
 	if _, err := os.Stat(migrated); err != nil {
-		t.Fatalf("首次启动应把旧账号迁到新目录: %v", err)
+		t.Fatalf("首次启动应把 %%APPDATA%% 里的旧账号迁回 ./auths: %v", err)
 	}
-	// 面板「移除账号」= 删掉新目录里的凭证文件
+	// 面板「移除账号」= 删掉项目目录里的凭证文件
 	if err := os.Remove(migrated); err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +247,7 @@ func TestLegacyMigrationDoesNotResurrectRemovedAccount(t *testing.T) {
 		t.Fatalf("第二次 Load: %v", err)
 	}
 	if _, err := os.Stat(migrated); err == nil {
-		t.Fatal("第二次启动把删掉的账号从旧目录拷回来了（issue #336）")
+		t.Fatal("第二次启动把删掉的账号从旧目录拷回来了（迁移标记没生效）")
 	}
 	if _, err := os.Stat(oldFile); err != nil {
 		t.Fatalf("旧目录原件仍应保留: %v", err)

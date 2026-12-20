@@ -9226,9 +9226,11 @@ if ($('btnQuotaScan')) $('btnQuotaScan').onclick = runQuotaScan;
 if ($('qsQ')) $('qsQ').oninput = () => renderQuotaScan({ rows: qsRows, enabled: true });
 
 /* ── 客户端接入 ───────────────────────────────────────────────────── */
-/* 只向服务端要「路径 + 片段」，不写盘：面板可能在容器里，碰不到客户端机器。
+/* 只向服务端要「路径 + 片段 / 深链」，不写盘：面板可能在容器里，碰不到客户端机器。
    密钥由服务端从当前生效配置里取，这里不落 localStorage、不进 URL。 */
 let acClients = [];
+let acModels = null;      // 「官方 CC Switch」模型下拉的选项缓存（/panel/api/models 的 id 列表）
+let acCcLinks = {};       // 当前渲染出的 ccswitch:// 深链（复制按钮按 id 查）
 
 async function loadAgentConfig() {
   const note = $('acNote');
@@ -9249,6 +9251,17 @@ async function loadAgentConfig() {
   }
 }
 
+async function ensureAcModels() {
+  if (acModels) return acModels;
+  try {
+    const d = await api('models');
+    acModels = (d.models || []).map(m => m && m.id).filter(Boolean);
+  } catch (_) {
+    acModels = [];
+  }
+  return acModels;
+}
+
 async function genAgentConfig() {
   const note = $('acNote');
   const sel = $('acClient');
@@ -9261,6 +9274,7 @@ async function genAgentConfig() {
   if (model) q += '&model=' + encodeURIComponent(model);
   if (note) note.textContent = '生成中…';
   try {
+    if (client === 'ccswitch') await ensureAcModels();
     const d = await api('agent_config?' + q);
     renderAgentConfig(d.result);
     if (note) note.textContent = '';
@@ -9273,6 +9287,7 @@ function renderAgentConfig(res) {
   const out = $('acOut');
   if (!out) return;
   if (!res) { out.innerHTML = ''; return; }
+  if (res.links && res.links.length) { renderCcSwitchLinks(res); return; }
   const files = (res.files || []).map((f, i) =>
     '<div class="box"><header><h3>' + esc(f.path) + '</h3>' +
     '<span class="note">' + esc(f.format) + ' · ' + esc(f.mode === 'merge' ? '并入现有文件' : f.mode) + '</span>' +
@@ -9294,16 +9309,111 @@ function renderAgentConfig(res) {
     (res.key_included ? '' : '<div class="hint">网关未启用鉴权，片段里的密钥是占位符，可原样保留。</div>') +
     (notes ? '<ul class="hint">' + notes + '</ul>' : '') +
     '</div></div>' + files;
-  out.querySelectorAll('[data-ac-copy]').forEach(btn => {
-    btn.onclick = () => copyAgentFile(btn.dataset.acCopy);
-  });
+}
+
+/* 「官方 CC Switch」：连接信息 + 两条 ccswitch:// 深链卡片 + 6 个模型映射下拉。 */
+const AC_CC_FIELDS = [
+  ['defaultModel', '默认模型（model）'],
+  ['sonnet', 'Sonnet（ANTHROPIC_DEFAULT_SONNET_MODEL）'],
+  ['opus', 'Opus（ANTHROPIC_DEFAULT_OPUS_MODEL）'],
+  ['haiku', 'Haiku（ANTHROPIC_DEFAULT_HAIKU_MODEL）'],
+  ['fable', 'Fable（fableModel）'],
+  ['codex', 'Codex 默认模型（model）'],
+];
+
+function renderCcSwitchLinks(res) {
+  const out = $('acOut');
+  if (!out) return;
+  const sel = res.selection || {};
+  acCcLinks = {};
+  (res.links || []).forEach(l => { acCcLinks[l.id] = l.url; });
+
+  const notes = (res.notes || []).map(n => '<li>' + esc(n) + '</li>').join('');
+  const conn =
+    '<div class="box"><header><h3>连接信息</h3><span class="grow"></span>' +
+    '<span class="note">' + esc(res.label || res.client) + '</span></header>' +
+    '<div class="pad"><div class="grid2">' +
+    '<label class="fld"><span class="lb">根地址（不带 /v1）</span>' +
+    '<input readonly value="' + esc(res.root_url) + '"></label>' +
+    '<label class="fld"><span class="lb">OpenAI 兼容地址</span>' +
+    '<input readonly value="' + esc(res.base_url) + '"></label>' +
+    '</div>' +
+    (res.key_included ? '' : '<div class="hint">网关未启用鉴权，深链里的密钥是占位符，可原样保留。</div>') +
+    (notes ? '<ul class="hint">' + notes + '</ul>' : '') +
+    '</div></div>';
+
+  const cards = (res.links || []).map(l => {
+    const desc = l.id === 'claude'
+      ? 'Claude Code 走原生 Anthropic 协议（/v1/messages）：endpoint 填根地址（不带 /v1），CC Switch 无需开启本地路由。'
+      : 'Codex 走原生 Responses 协议（/v1/responses）：endpoint 填 /v1 地址，wire_api=responses、model_catalog_url 指向 /codex/models，CC Switch 无需开启本地路由。';
+    return '<div class="box ac-link-card"><header><h3>' + esc(l.label) + '</h3>' +
+      '<span class="note">ccswitch:// 一键导入</span><span class="grow"></span>' +
+      '<span class="note">需要官方 CC Switch v4.0.10+</span></header>' +
+      '<div class="pad"><div class="note">' + esc(desc) + '</div>' +
+      '<div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">' +
+      '<a class="btn primary" href="' + esc(l.url) + '">打开 CC Switch 导入</a>' +
+      '<button type="button" class="btn" data-cc-copy="' + esc(l.id) + '">复制链接</button>' +
+      '</div></div></div>';
+  }).join('');
+
+  const optionList = (cur) => {
+    const list = [];
+    const add = (v) => { if (v && list.indexOf(v) < 0) list.push(v); };
+    (acModels || []).forEach(add);
+    AC_CC_FIELDS.forEach(([k]) => add(sel[k]));
+    add(cur);
+    return list.map(x => '<option value="' + esc(x) + '"' + (x === cur ? ' selected' : '') + '>' + esc(x) + '</option>').join('');
+  };
+  const selects = AC_CC_FIELDS.map(([k, label]) =>
+    '<label class="fld"><span class="lb">' + esc(label) + '</span>' +
+    '<select id="acCcSel' + esc(k) + '" data-cc-field="' + esc(k) + '">' + optionList(sel[k]) + '</select></label>'
+  ).join('');
+  const mapping =
+    '<div class="box ac-map"><header><h3>模型映射</h3><span class="grow"></span>' +
+    '<button type="button" class="xs" data-cc-reset="1" id="acCcReset">恢复默认映射</button></header>' +
+    '<div class="pad"><div class="grid2">' + selects + '</div>' +
+    '<div class="hint" style="margin-top:10px">修改下拉会自动保存到 <code>config.json</code> 的 <code>ccswitch</code> 字段（重启不丢）；默认映射包含国服 / 国际服各两个免费模型。</div>' +
+    '</div></div>';
+
+  out.innerHTML = conn + cards + mapping;
+}
+
+async function saveCcSwitchSelection() {
+  const out = $('acOut');
+  if (!out) return;
+  const body = {};
+  out.querySelectorAll('[data-cc-field]').forEach(x => { body[x.dataset.ccField] = x.value; });
+  try {
+    await api('agent_config/ccswitch', { method: 'POST', body: JSON.stringify(body) });
+    toast('已保存模型映射');
+    await genAgentConfig();
+  } catch (e) {
+    toast('保存模型映射失败：' + (e.message || e), 'bad');
+    await genAgentConfig();
+  }
+}
+
+async function resetCcSwitch() {
+  try {
+    await api('agent_config/ccswitch', { method: 'POST', body: JSON.stringify({ reset: true }) });
+    toast('已恢复默认映射');
+    await genAgentConfig();
+  } catch (e) {
+    toast('恢复默认失败：' + (e.message || e), 'bad');
+  }
+}
+
+function copyCcSwitchLink(id) {
+  const url = acCcLinks[id];
+  if (!url) return;
+  copyText(url).then(() => toast('已复制导入链接')).catch(e => toast('复制失败：' + (e.message || e), 'bad'));
 }
 
 async function copyAgentFile(i) {
   const pre = $('acPre' + i);
   if (!pre) return;
   try {
-    await navigator.clipboard.writeText(pre.textContent);
+    await copyText(pre.textContent);
     toast('已复制');
   } catch (e) {
     toast('复制失败：' + (e.message || e), 'bad');
@@ -9312,3 +9422,19 @@ async function copyAgentFile(i) {
 
 if ($('btnAcGen')) $('btnAcGen').onclick = () => genAgentConfig();
 if ($('acClient')) $('acClient').onchange = () => genAgentConfig();
+// 事件委托绑在函数体外：#acOut 内容随渲染重建，逐元素绑定容易漏。
+if ($('acOut')) {
+  $('acOut').addEventListener('click', (e) => {
+    const t = e.target;
+    if (!t || !t.closest) return;
+    const copyFile = t.closest('[data-ac-copy]');
+    if (copyFile) { copyAgentFile(copyFile.dataset.acCopy); return; }
+    const copyLink = t.closest('[data-cc-copy]');
+    if (copyLink) { copyCcSwitchLink(copyLink.dataset.ccCopy); return; }
+    if (t.closest('[data-cc-reset]')) { resetCcSwitch(); }
+  });
+  $('acOut').addEventListener('change', (e) => {
+    const t = e.target;
+    if (t && t.closest && t.closest('[data-cc-field]')) saveCcSwitchSelection();
+  });
+}

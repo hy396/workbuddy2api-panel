@@ -160,7 +160,7 @@ func New(version, repository, configPath string, settings Settings) *Manager {
 		executable = resolved
 	}
 	if repository == "" {
-		repository = "misakano7545/workbuddy2api-panel"
+		repository = "hy396/workbuddy2api-panel"
 	}
 	if settings.AutoTime == "" {
 		settings.AutoTime = "04:00"
